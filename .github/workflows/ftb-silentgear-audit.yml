@@ -1,0 +1,216 @@
+name: Temporary FTB Evolution Silent Gear audit
+
+on:
+  push:
+    branches:
+      - tmp-ftb-evolution-fetch-20260828
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Download and install exact FTB Evolution server distribution
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p ftb-server audit
+          curl -fL --retry 6 --retry-delay 5 --retry-all-errors \
+            -o serverinstaller \
+            'https://api.feed-the-beast.com/v1/modpacks/public/modpack/125/100487/server/linux'
+          chmod +x serverinstaller
+          ./serverinstaller \
+            -auto -force -no-java \
+            -pack 125 -version 100487 \
+            -dir "$GITHUB_WORKSPACE/ftb-server" \
+            -threads 8 -timeout 15m \
+            2>&1 | tee audit/installer.log
+          find ftb-server -maxdepth 2 -type f | sort > audit/server-top-level-files.txt
+
+      - name: Extract Silent Gear resources, all item tags, pack scripts and provenance
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p audit/jars audit/pack
+          : > audit/jar-index.tsv
+          printf 'jar\tsha256\tsize_bytes\n' > audit/jar-index.tsv
+
+          for jar in ftb-server/mods/*.jar; do
+            [ -f "$jar" ] || continue
+            bn="$(basename "$jar")"
+            safe="$(printf '%s' "$bn" | tr -c 'A-Za-z0-9._-' '_')"
+            printf '%s\t%s\t%s\n' "$bn" "$(sha256sum "$jar" | awk '{print $1}')" "$(stat -c %s "$jar")" >> audit/jar-index.tsv
+            mkdir -p "audit/jars/$safe/META-INF"
+            if unzip -Z1 "$jar" | grep -qx 'META-INF/neoforge.mods.toml'; then
+              unzip -p "$jar" META-INF/neoforge.mods.toml > "audit/jars/$safe/META-INF/neoforge.mods.toml"
+            elif unzip -Z1 "$jar" | grep -qx 'META-INF/mods.toml'; then
+              unzip -p "$jar" META-INF/mods.toml > "audit/jars/$safe/META-INF/mods.toml"
+            elif unzip -Z1 "$jar" | grep -qx 'fabric.mod.json'; then
+              unzip -p "$jar" fabric.mod.json > "audit/jars/$safe/fabric.mod.json"
+            fi
+
+            unzip -Z1 "$jar" | grep -E '^data/[^/]+/(silentgear_materials|sgear_materials|silentgear_traits|sgear_traits|tags/item)/.*\.json$|^assets/[^/]+/lang/en_us\.json$' > /tmp/sg_entries.txt || true
+            while IFS= read -r entry; do
+              [ -n "$entry" ] || continue
+              dest="audit/jars/$safe/$entry"
+              mkdir -p "$(dirname "$dest")"
+              unzip -p "$jar" "$entry" > "$dest"
+            done < /tmp/sg_entries.txt
+          done
+
+          if [ -d ftb-server/kubejs ]; then
+            rsync -a --exclude='.cache' ftb-server/kubejs/ audit/pack/kubejs/
+          fi
+          if [ -d ftb-server/defaultconfigs ]; then
+            rsync -a ftb-server/defaultconfigs/ audit/pack/defaultconfigs/
+          fi
+          if [ -d ftb-server/global_packs ]; then
+            rsync -a ftb-server/global_packs/ audit/pack/global_packs/
+          fi
+          if [ -d ftb-server/config/openloader ]; then
+            rsync -a ftb-server/config/openloader/ audit/pack/openloader/
+          fi
+
+          mkdir -p audit/pack/config
+          find ftb-server/config -maxdepth 3 -type f \
+            \( -iname '*silentgear*' -o -iname '*silent_gear*' -o -iname '*sgear*' \) \
+            -print0 2>/dev/null | while IFS= read -r -d '' file; do
+              rel="${file#ftb-server/config/}"
+              mkdir -p "audit/pack/config/$(dirname "$rel")"
+              cp "$file" "audit/pack/config/$rel"
+            done
+
+          find ftb-server -type f \
+            \( -path '*/data/*/silentgear_materials/*.json' -o \
+               -path '*/data/*/sgear_materials/*.json' -o \
+               -path '*/data/*/silentgear_traits/*.json' -o \
+               -path '*/data/*/sgear_traits/*.json' \) \
+            -not -path 'ftb-server/mods/*' -not -path 'ftb-server/libraries/*' \
+            -print > audit/disk-silentgear-resources.txt || true
+
+          find audit -type f | sort > audit/extracted-files.txt
+
+      - name: Probe actual runtime registry and material IDs
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euxo pipefail
+          echo 'eula=true' > ftb-server/eula.txt
+          cat > ftb-server/user_jvm_args.txt <<'EOF'
+          -Xms1G
+          -Xmx5G
+          -XX:+UseG1GC
+          EOF
+          touch ftb-server/server.properties
+          cat >> ftb-server/server.properties <<'EOF'
+          max-tick-time=-1
+          online-mode=false
+          view-distance=2
+          simulation-distance=2
+          sync-chunk-writes=false
+          EOF
+
+          python - <<'PY'
+          import os, queue, subprocess, sys, threading, time
+          from pathlib import Path
+
+          root = Path('ftb-server').resolve()
+          out = Path('audit/server-console.log').resolve()
+          launch = next((p for p in (root/'run.sh', root/'start.sh', root/'server-start.sh') if p.exists()), None)
+          if launch is None:
+              out.write_text('No server launch script found.\n', encoding='utf-8')
+              raise SystemExit(2)
+          launch.chmod(launch.stat().st_mode | 0o111)
+          env = os.environ.copy()
+          proc = subprocess.Popen(
+              ['bash', launch.name, 'nogui'], cwd=root,
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+              text=True, bufsize=1, env=env,
+          )
+          q = queue.Queue()
+          def reader():
+              for line in proc.stdout:
+                  q.put(line)
+              q.put(None)
+          threading.Thread(target=reader, daemon=True).start()
+          deadline = time.monotonic() + 1200
+          ready_at = None
+          sent_list = False
+          sent_stop = False
+          with out.open('w', encoding='utf-8') as log:
+              while time.monotonic() < deadline:
+                  try:
+                      line = q.get(timeout=1)
+                  except queue.Empty:
+                      line = ''
+                  if line is None:
+                      break
+                  if line:
+                      log.write(line); log.flush()
+                      sys.stdout.write(line); sys.stdout.flush()
+                      if not sent_list and ('Done (' in line or 'For help, type' in line):
+                          proc.stdin.write('sgear mats list\n'); proc.stdin.flush()
+                          sent_list = True
+                          ready_at = time.monotonic()
+                  if sent_list and not sent_stop and ready_at and time.monotonic() - ready_at > 45:
+                      proc.stdin.write('stop\n'); proc.stdin.flush()
+                      sent_stop = True
+                  if proc.poll() is not None:
+                      break
+              if proc.poll() is None:
+                  try:
+                      proc.stdin.write('stop\n'); proc.stdin.flush()
+                      proc.wait(timeout=45)
+                  except Exception:
+                      proc.terminate()
+                      try: proc.wait(timeout=20)
+                      except Exception: proc.kill()
+          raise SystemExit(proc.returncode or 0)
+          PY
+
+      - name: Collect runtime logs and machine-readable counts
+        if: always()
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p audit/runtime-logs
+          cp -a ftb-server/logs/. audit/runtime-logs/ 2>/dev/null || true
+          cp ftb-server/server.properties audit/ 2>/dev/null || true
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+          paths = [Path('audit/server-console.log'), Path('ftb-server/logs/latest.log')]
+          text = '\n'.join(p.read_text(encoding='utf-8', errors='replace') for p in paths if p.exists())
+          result = {
+              'materials_loaded_counts': [int(x) for x in re.findall(r'Materials loaded:\s*(\d+)', text)],
+              'traits_loaded_counts': [int(x) for x in re.findall(r'Traits loaded:\s*(\d+)', text)],
+              'parts_loaded_counts': [int(x) for x in re.findall(r'Parts loaded:\s*(\d+)', text)],
+              'resource_ids_seen': sorted(set(re.findall(r'\b[a-z0-9_.-]+:[a-z0-9_./-]+\b', text))),
+              'server_reached_done': 'Done (' in text,
+          }
+          Path('audit/runtime-summary.json').write_text(json.dumps(result, indent=2, sort_keys=True), encoding='utf-8')
+          PY
+          du -ah audit | sort -h | tail -50 > audit/artifact-size-tail.txt
+
+      - name: Upload raw pack audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ftb-evolution-1.43.1-silentgear-raw-audit
+          path: audit
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 3
