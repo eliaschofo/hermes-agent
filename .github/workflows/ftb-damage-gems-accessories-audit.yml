@@ -1,0 +1,192 @@
+name: Temporary FTB Evolution damage gems and accessories audit
+
+on:
+  push:
+    branches:
+      - tmp-ftb-evolution-fetch-20260828
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install exact FTB Evolution 1.43.1
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p ftb-server out
+          curl -fL --retry 6 --retry-delay 5 --retry-all-errors \
+            -o serverinstaller \
+            'https://api.feed-the-beast.com/v1/modpacks/public/modpack/125/100487/server/linux'
+          chmod +x serverinstaller
+          ./serverinstaller -auto -force -no-java -pack 125 -version 100487 \
+            -dir "$GITHUB_WORKSPACE/ftb-server" -threads 8 -timeout 15m
+
+      - name: Extract gem, affix, accessory, config and visual resources
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p out/jars out/pack
+          printf 'jar\tsha256\n' > out/jars.tsv
+          for jar in ftb-server/mods/*.jar; do
+            bn="$(basename "$jar")"
+            case "$bn" in
+              *Apotheosis*|*ApothicAttributes*|*apothic_compat*|*irons_apothic*|*curios*|*relics*|*reliquified*|*Cataclysm*|*cataclysm*|*malum*|*irons_spellbooks*|*neovitae*|*fargostalismans*|*gaze*|*Cognition*|*cognition*|*reliquary*|*silent-gear*|*ars_nouveau*|*ars_elemental*|*baubley-heart*|*forbidden_arcanus*) ;;
+              *) continue ;;
+            esac
+            safe="$(printf '%s' "$bn" | tr -c 'A-Za-z0-9._-' '_')"
+            printf '%s\t%s\n' "$bn" "$(sha256sum "$jar" | awk '{print $1}')" >> out/jars.tsv
+            mkdir -p "out/jars/$safe"
+            unzip -Z1 "$jar" | grep -E \
+              '^META-INF/(neo)?forge\.mods\.toml$|^fabric\.mod\.json$|^data/[^/]+/(gems?|affixes?|rarities|attributes|relics|abilities|curios|tags/item|tags/entity_type|damage_type|loot_tables?|recipes?)/.*\.json$|^data/curios/tags/item/.*\.json$|^assets/[^/]+/lang/en_us\.json$|^assets/[^/]+/models/item/.*\.json$|^assets/[^/]+/textures/item/.*\.png$' \
+              > /tmp/entries.txt || true
+            while IFS= read -r entry; do
+              [ -n "$entry" ] || continue
+              dest="out/jars/$safe/$entry"
+              mkdir -p "$(dirname "$dest")"
+              unzip -p "$jar" "$entry" > "$dest"
+            done < /tmp/entries.txt
+          done
+
+          rsync -a ftb-server/kubejs/ out/pack/kubejs/ 2>/dev/null || true
+          rsync -a ftb-server/defaultconfigs/ out/pack/defaultconfigs/ 2>/dev/null || true
+          mkdir -p out/pack/config
+          find ftb-server/config -maxdepth 3 -type f \
+            \( -iname '*apoth*' -o -iname '*curios*' -o -iname '*relic*' -o -iname '*cataclysm*' -o -iname '*malum*' -o -iname '*iron*spell*' -o -iname '*neovitae*' -o -iname '*gaze*' \) \
+            -print0 2>/dev/null | while IFS= read -r -d '' file; do
+              rel="${file#ftb-server/config/}"
+              mkdir -p "out/pack/config/$(dirname "$rel")"
+              cp "$file" "out/pack/config/$rel"
+            done
+
+      - name: Inspect Curios API signatures
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curio_jar="$(find ftb-server/mods -maxdepth 1 -type f -iname 'curios-*.jar' | head -1)"
+          mkdir -p out/javap
+          jar tf "$curio_jar" | grep -E 'CuriosApi|ICurioItem|ICuriosHelper|SlotContext|CurioAttributeModifiers' > out/javap/classes.txt || true
+          while IFS= read -r classfile; do
+            [ -n "$classfile" ] || continue
+            cls="${classfile%.class}"
+            cls="${cls//\//.}"
+            javap -classpath "$curio_jar" -public "$cls" >> out/javap/api.txt 2>&1 || true
+          done < out/javap/classes.txt
+
+      - name: Export runtime Curios item roster and default components
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p ftb-server/kubejs/server_scripts runtime
+          cat > ftb-server/kubejs/server_scripts/zz_chatgpt_curios_export.js <<'EOF'
+          ServerEvents.loaded(event => {
+            try {
+              var BuiltInRegistries = Java.loadClass('net.minecraft.core.registries.BuiltInRegistries')
+              var rows = []
+              var it = BuiltInRegistries.ITEM.iterator()
+              while (it.hasNext()) {
+                var item = it.next()
+                var id = String(BuiltInRegistries.ITEM.getKey(item))
+                var holder = BuiltInRegistries.ITEM.wrapAsHolder(item)
+                var tags = []
+                var tagIt = holder.tags().iterator()
+                while (tagIt.hasNext()) {
+                  var tag = String(tagIt.next().location())
+                  if (tag.startsWith('curios:')) tags.push(tag)
+                }
+                if (tags.length === 0) continue
+                var stack = item.getDefaultInstance()
+                rows.push({
+                  id: id,
+                  tags: tags,
+                  hover_name: String(stack.getHoverName().getString()),
+                  rarity: String(stack.getRarity()),
+                  max_stack_size: stack.getMaxStackSize(),
+                  max_damage: stack.getMaxDamage(),
+                  components: String(stack.getComponents())
+                })
+              }
+              rows.sort((a,b) => String(a.id).localeCompare(String(b.id)))
+              JsonIO.write('kubejs/curios_runtime_export.json', {pack:'FTB Evolution', version:'1.43.1', count:rows.length, items:rows})
+              console.info('[CURIOS_RUNTIME_EXPORT] wrote ' + rows.length + ' items')
+            } catch (e) {
+              console.error('[CURIOS_RUNTIME_EXPORT] FAILED: ' + e)
+            }
+          })
+          EOF
+          echo 'eula=true' > ftb-server/eula.txt
+          cat > ftb-server/user_jvm_args.txt <<'EOF'
+          -Xms1G
+          -Xmx5G
+          -XX:+UseG1GC
+          EOF
+          cat >> ftb-server/server.properties <<'EOF'
+          max-tick-time=-1
+          online-mode=false
+          view-distance=2
+          simulation-distance=2
+          sync-chunk-writes=false
+          EOF
+          python - <<'PY'
+          import queue, subprocess, sys, threading, time
+          from pathlib import Path
+          root=Path('ftb-server').resolve(); out=Path('runtime/server-console.log').resolve()
+          launch=next((p for p in (root/'run.sh',root/'start.sh',root/'server-start.sh') if p.exists()),None)
+          if launch is None: raise SystemExit('no launch script')
+          launch.chmod(launch.stat().st_mode|0o111)
+          p=subprocess.Popen(['bash',launch.name,'nogui'],cwd=root,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
+          q=queue.Queue()
+          def rd():
+              for line in p.stdout:q.put(line)
+              q.put(None)
+          threading.Thread(target=rd,daemon=True).start()
+          deadline=time.monotonic()+1200; done_at=None
+          with out.open('w',encoding='utf-8') as log:
+              while time.monotonic()<deadline:
+                  try: line=q.get(timeout=1)
+                  except queue.Empty: line=''
+                  if line is None: break
+                  if line:
+                      log.write(line);log.flush();sys.stdout.write(line);sys.stdout.flush()
+                      if '[CURIOS_RUNTIME_EXPORT] wrote ' in line: done_at=time.monotonic()
+                  candidates=list(root.rglob('curios_runtime_export.json'))
+                  if candidates and done_at is None: done_at=time.monotonic()
+                  if done_at is not None and time.monotonic()-done_at>10:
+                      p.stdin.write('stop\n');p.stdin.flush();break
+                  if p.poll() is not None: break
+              if p.poll() is None:
+                  try:p.stdin.write('stop\n');p.stdin.flush();p.wait(timeout=45)
+                  except Exception:
+                      p.terminate()
+                      try:p.wait(timeout=20)
+                      except Exception:p.kill()
+          PY
+          find ftb-server -name curios_runtime_export.json -type f -print -exec cp {} runtime/curios_runtime_export.json \; || true
+          test -s runtime/curios_runtime_export.json
+          cp -a runtime out/runtime
+
+      - name: Build index and upload
+        if: always()
+        shell: bash
+        run: |
+          set -euxo pipefail
+          find out -type f | sort > out/files.txt
+          du -ah out | sort -h | tail -80 > out/sizes.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ftb-evolution-1.43.1-damage-gems-accessories
+          path: out
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 9
